@@ -1,0 +1,177 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, release/* ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build type'
+        required: true
+        default: 'debug'
+        type: choice
+        options: [ debug, release ]
+
+env:
+  UNITY_VERSION: 2023.2.20f1    # ← change to your Unity version
+  UNITY_LICENSE_VAR: UNITY_LICENSE
+  PROJECT_PATH: .
+  BUILD_NAME: PixelFarm
+
+jobs:
+  # ── 1. Activation ─────────────────────────────────────────────────────────
+  activate:
+    name: Request Unity Activation File
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.build_type == 'debug'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: game-ci/unity-request-activation-file@v2
+        id: getManualLicenseFile
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Unity_v${{ env.UNITY_VERSION }}.alf
+          path: ${{ steps.getManualLicenseFile.outputs.filePath }}
+
+  # ── 2. Test ────────────────────────────────────────────────────────────────
+  test:
+    name: Run Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: Library-
+
+      - uses: game-ci/unity-test-runner@v4
+        id: tests
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: ${{ env.PROJECT_PATH }}
+          unityVersion: ${{ env.UNITY_VERSION }}
+          testMode: EditMode
+          artifactsPath: test-results
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+          checkName: Unit Test Results
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Test Results
+          path: test-results
+
+  # ── 3. Build APK ──────────────────────────────────────────────────────────
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    needs: test
+    outputs:
+      buildVersion: ${{ steps.bump_version.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      # Cache Unity Library folder (huge speedup)
+      - uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-Android-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: |
+            Library-Android-
+            Library-
+
+      # Bump version automatically
+      - name: Bump Version
+        id: bump_version
+        run: |
+          VERSION="1.0.${{ github.run_number }}"
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Build version: $VERSION"
+
+      # Decode keystore from secret
+      - name: Decode Keystore
+        run: |
+          mkdir -p $HOME/keystore
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > $HOME/keystore/pixelfarm.keystore
+          echo "KEYSTORE_PATH=$HOME/keystore/pixelfarm.keystore" >> $GITHUB_ENV
+
+      # Unity Build
+      - uses: game-ci/unity-builder@v4
+        id: build
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: ${{ env.PROJECT_PATH }}
+          unityVersion: ${{ env.UNITY_VERSION }}
+          targetPlatform: Android
+          buildName: ${{ env.BUILD_NAME }}
+          buildMethod: BuildScript.BuildAndroid
+          versioning: Custom
+          version: ${{ steps.bump_version.outputs.version }}
+          androidAppBundle: false         # APK, not AAB
+          androidKeystoreName: ${{ env.KEYSTORE_PATH }}
+          androidKeystorePass: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          androidKeyaliasName: ${{ secrets.ANDROID_KEY_ALIAS }}
+          androidKeyaliasPass: ${{ secrets.ANDROID_KEY_PASS }}
+          androidTargetSdkVersion: AndroidApiLevel34
+          androidMinSdkVersion: AndroidApiLevel26
+
+      # Upload APK artifact
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BUILD_NAME }}-v${{ steps.bump_version.outputs.version }}
+          path: build/Android/${{ env.BUILD_NAME }}.apk
+          retention-days: 30
+
+  # ── 4. Release ────────────────────────────────────────────────────────────
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BUILD_NAME }}-v${{ needs.build.outputs.buildVersion }}
+          path: artifacts/
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.build.outputs.buildVersion }}
+          name: "PixelFarm v${{ needs.build.outputs.buildVersion }}"
+          body: |
+            ## What's New
+            - Auto-build from commit ${{ github.sha }}
+            
+            ## Installation
+            1. Download `PixelFarm.apk`
+            2. Enable *Install from unknown sources* on your device
+            3. Open the APK to install
+            
+            > ⚠️ Minimum Android 8.0 (API 26)
+          files: artifacts/*.apk
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
